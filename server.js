@@ -1,0 +1,31 @@
+require('dotenv').config();
+const express=require('express'), session=require('express-session'), helmet=require('helmet'), bcrypt=require('bcryptjs'), Database=require('better-sqlite3'), multer=require('multer'), path=require('path'), fs=require('fs'), crypto=require('crypto');
+const app=express(), db=new Database(path.join(__dirname,'amora.sqlite'));
+app.use(helmet({contentSecurityPolicy:false})); app.use(express.json()); app.use(express.urlencoded({extended:true}));
+app.use(session({secret:process.env.SESSION_SECRET||'change-me-now',resave:false,saveUninitialized:false,cookie:{httpOnly:true,sameSite:'lax',secure:process.env.NODE_ENV==='production',maxAge:8*60*60*1000}}));
+const publicDir=path.join(__dirname,'public');
+// Explicit homepage route: prevents a missing static index mapping from returning 'Cannot GET /'.
+app.get('/',(req,res)=>res.sendFile(path.join(publicDir,'index.html')));
+app.use(express.static(publicDir));
+app.get('/healthz',(req,res)=>res.json({ok:true,service:'AMORA Shop'}));
+fs.mkdirSync(path.join(__dirname,'uploads'),{recursive:true});
+const upload=multer({dest:path.join(__dirname,'uploads'),limits:{fileSize:50*1024*1024}});
+db.exec(`CREATE TABLE IF NOT EXISTS admins(id INTEGER PRIMARY KEY,username TEXT UNIQUE,password TEXT); CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT,description TEXT,category TEXT,price INTEGER,delivery TEXT,stock INTEGER DEFAULT 1,active INTEGER DEFAULT 1,created_at TEXT DEFAULT CURRENT_TIMESTAMP); CREATE TABLE IF NOT EXISTS orders(id TEXT PRIMARY KEY,product_id INTEGER,name TEXT,email TEXT,amount INTEGER,status TEXT DEFAULT 'pending',delivery TEXT,created_at TEXT DEFAULT CURRENT_TIMESTAMP);`);
+if(!db.prepare('SELECT id FROM admins LIMIT 1').get()){db.prepare('INSERT INTO admins(username,password) VALUES(?,?)').run(process.env.ADMIN_USERNAME||'admin',bcrypt.hashSync(process.env.ADMIN_PASSWORD||'ChangeThisPassword123!',10));}
+const admin=(req,res,next)=>req.session.admin?next():res.status(401).json({error:'Bạn cần đăng nhập quản trị.'});
+app.get('/api/config',(req,res)=>res.json({shop:process.env.SHOP_NAME||'AMORA',bank:process.env.BANK_NAME||'Vietcombank',bankCode:process.env.BANK_CODE||'VCB',account:process.env.BANK_ACCOUNT||'',owner:process.env.BANK_OWNER||''}));
+app.get('/api/products',(req,res)=>res.json(db.prepare('SELECT id,name,description,category,price,stock FROM products WHERE active=1 ORDER BY id DESC').all()));
+app.post('/api/orders',(req,res)=>{const {productId,name,email}=req.body; const p=db.prepare('SELECT * FROM products WHERE id=? AND active=1 AND stock>0').get(productId); if(!p)return res.status(404).json({error:'Sản phẩm không còn hàng.'}); if(!name||!email)return res.status(400).json({error:'Vui lòng nhập tên và email.'}); const id='AM'+Date.now().toString(36).toUpperCase()+crypto.randomBytes(2).toString('hex').toUpperCase(); db.prepare('INSERT INTO orders(id,product_id,name,email,amount,status) VALUES(?,?,?,?,? ,?)').run(id,p.id,name,email,p.price,'pending'); res.json({id,amount:p.price,message:'Đơn đã tạo. Chuyển khoản đúng nội dung mã đơn và chờ xác nhận.'});});
+app.get('/api/orders/:id',(req,res)=>{const o=db.prepare('SELECT id,amount,status,delivery,created_at FROM orders WHERE id=?').get(req.params.id); if(!o)return res.status(404).json({error:'Không tìm thấy đơn.'}); res.json(o);});
+app.post('/api/admin/login',(req,res)=>{const a=db.prepare('SELECT * FROM admins WHERE username=?').get(req.body.username); if(!a||!bcrypt.compareSync(req.body.password||'',a.password))return res.status(401).json({error:'Sai tài khoản hoặc mật khẩu.'}); req.session.admin={id:a.id,username:a.username}; res.json({ok:true});});
+app.post('/api/admin/logout',admin,(req,res)=>req.session.destroy(()=>res.json({ok:true})));
+app.get('/api/admin/me',(req,res)=>res.json({loggedIn:!!req.session.admin,user:req.session.admin?.username}));
+app.get('/api/admin/products',admin,(req,res)=>res.json(db.prepare('SELECT * FROM products ORDER BY id DESC').all()));
+app.post('/api/admin/products',admin,(req,res)=>{const {name,description,category,price,delivery,stock}=req.body;if(!name||!Number.isInteger(Number(price))||Number(price)<0)return res.status(400).json({error:'Tên và giá hợp lệ là bắt buộc.'}); const r=db.prepare('INSERT INTO products(name,description,category,price,delivery,stock) VALUES(?,?,?,?,?,?)').run(name,description||'',category||'File',Number(price),delivery||'',Number(stock)||1);res.json({id:r.lastInsertRowid});});
+app.patch('/api/admin/products/:id',admin,(req,res)=>{const {active,stock,price,delivery}=req.body;db.prepare('UPDATE products SET active=COALESCE(?,active),stock=COALESCE(?,stock),price=COALESCE(?,price),delivery=COALESCE(?,delivery) WHERE id=?').run(active??null,stock??null,price??null,delivery??null,req.params.id);res.json({ok:true});});
+app.get('/api/admin/orders',admin,(req,res)=>res.json(db.prepare('SELECT o.*,p.name product FROM orders o LEFT JOIN products p ON p.id=o.product_id ORDER BY o.created_at DESC').all()));
+app.post('/api/admin/orders/:id/paid',admin,(req,res)=>{const o=db.prepare('SELECT * FROM orders WHERE id=?').get(req.params.id);if(!o)return res.status(404).json({error:'Không tìm thấy đơn.'});const p=db.prepare('SELECT * FROM products WHERE id=?').get(o.product_id);if(!p)return res.status(404).json({error:'Sản phẩm không tồn tại.'});db.prepare('UPDATE orders SET status=?,delivery=? WHERE id=?').run('paid',p.delivery||'Admin chưa nhập nội dung giao hàng cho sản phẩm này.',o.id);db.prepare('UPDATE products SET stock=MAX(0,stock-1) WHERE id=?').run(p.id);res.json({ok:true});});
+app.post('/api/admin/orders/:id/delivery',admin,(req,res)=>{db.prepare('UPDATE orders SET delivery=? WHERE id=?').run(req.body.delivery||'',req.params.id);res.json({ok:true});});
+app.post('/api/admin/upload',admin,upload.single('file'),(req,res)=>{if(!req.file)return res.status(400).json({error:'Chưa chọn file.'});res.json({file:req.file.filename,original:req.file.originalname});});
+app.get('/download/:file',admin,(req,res)=>{const f=path.join(__dirname,'uploads',path.basename(req.params.file));if(fs.existsSync(f))res.download(f);else res.status(404).send('Không tìm thấy file');});
+const port=process.env.PORT||3000;app.listen(port,'0.0.0.0',()=>console.log(`AMORA Shop running on port ${port}; public=${publicDir}`));
